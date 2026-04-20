@@ -115,7 +115,7 @@ type Room struct {
 	Setting       string           `json:"setting,omitempty" bson:"setting,omitempty"`
 	Summary       string           `json:"summary,omitempty" bson:"summary,omitempty"`
 	CreatedBy     string           `json:"created_by,omitempty" bson:"created_by,omitempty"`
-	Status        string           `json:"status,omitempty" bson:"status,omitempty"`
+	Status        RoomStatus       `json:"status,omitempty" bson:"status,omitempty"`
 	Tags          []string         `json:"tags,omitempty" bson:"tags,omitempty"`
 	MaxCharacters int              `json:"max_characters" bson:"max_characters"`
 	Characters    []Character      `json:"characters,omitempty" bson:"characters,omitempty"`
@@ -169,7 +169,7 @@ func (r *Room) Normalize() {
 	r.Setting = strings.TrimSpace(r.Setting)
 	r.Summary = strings.TrimSpace(r.Summary)
 	r.CreatedBy = strings.TrimSpace(r.CreatedBy)
-	r.Status = strings.TrimSpace(r.Status)
+	r.Status = RoomStatus(strings.TrimSpace(string(r.Status)))
 	if len(r.Tags) > 0 {
 		tags := make([]string, 0, len(r.Tags))
 		for _, tag := range r.Tags {
@@ -183,16 +183,19 @@ func (r *Room) Normalize() {
 	if r.MaxCharacters <= 0 || r.MaxCharacters > DefaultRoomMaxCharacters {
 		r.MaxCharacters = DefaultRoomMaxCharacters
 	}
-	if strings.TrimSpace(r.Status) == "" {
-		r.Status = "active"
+	if r.Status == "" {
+		r.Status = RoomStatusActive
 	}
-	if strings.TrimSpace(r.Scene.Mood) == "" {
+	r.Scene.Mood = strings.TrimSpace(r.Scene.Mood)
+	if r.Scene.Mood == "" {
 		r.Scene.Mood = "neutral"
 	}
-	if strings.TrimSpace(r.Scene.TimeOfDay) == "" {
+	r.Scene.TimeOfDay = strings.TrimSpace(r.Scene.TimeOfDay)
+	if r.Scene.TimeOfDay == "" {
 		r.Scene.TimeOfDay = "unknown"
 	}
-	if strings.TrimSpace(r.Scene.Location) == "" {
+	r.Scene.Location = strings.TrimSpace(r.Scene.Location)
+	if r.Scene.Location == "" {
 		r.Scene.Location = "unknown"
 	}
 }
@@ -283,9 +286,13 @@ func (r Room) Clone() Room {
 	return clone
 }
 
-// Clone returns a shallow copy of the message.
+// Clone returns a deep copy of the message.
 func (m Message) Clone() Message {
 	clone := m
+	if m.EditedAt != nil {
+		t := *m.EditedAt
+		clone.EditedAt = &t
+	}
 	if len(m.Metadata) > 0 {
 		clone.Metadata = make(map[string]any, len(m.Metadata))
 		for k, v := range m.Metadata {

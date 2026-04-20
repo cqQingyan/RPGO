@@ -9,6 +9,7 @@ import (
 
 	"rpbackend/internal/domain"
 	"rpbackend/internal/llm"
+	"rpbackend/internal/prompt"
 	"rpbackend/internal/util"
 )
 
@@ -94,7 +95,7 @@ func (c *Coordinator) RunStep(
 
 	for _, character := range ordered {
 		provider := c.providerFactory(&character)
-		prompt := buildCharacterPrompt(*room, &character, userInput, recentMessages, contextDocs)
+		p := prompt.BuildCharacterPrompt(*room, &character, userInput, recentMessages, contextDocs)
 		model := c.defaultModel
 		if character.Model != "" {
 			model = character.Model
@@ -105,7 +106,7 @@ func (c *Coordinator) RunStep(
 			RoomID:       room.ID,
 			CharacterID:  character.ID,
 			SystemPrompt: character.SystemPrompt,
-			Messages:     prompt,
+			Messages:     p,
 		})
 		if err != nil {
 			result.Messages = outputs
@@ -197,54 +198,6 @@ func lastUserMessage(messages []domain.Message) string {
 	return ""
 }
 
-func buildCharacterPrompt(room domain.Room, character *domain.Character, userInput string, messages []domain.Message, docs []domain.KnowledgeDocument) []llm.ChatMessage {
-	systemLines := []string{
-		"你是房间制RP引擎中的角色生成器，必须保持高自由度、连续性和人物一致性。",
-		"房间名称: " + room.Name,
-		"场景: " + room.Scene.Location + " / " + room.Scene.Mood + " / " + room.Scene.TimeOfDay,
-		"请优先遵循世界观、角色设定、社交状态与RAG上下文。",
-		"如果信息不足，合理补全但不要跳出角色。",
-	}
-	if character != nil {
-		if strings.TrimSpace(character.Name) != "" {
-			systemLines = append(systemLines, "当前角色: "+character.Name)
-		}
-		if strings.TrimSpace(character.Persona) != "" {
-			systemLines = append(systemLines, "角色人格: "+character.Persona)
-		}
-		if strings.TrimSpace(character.Memory) != "" {
-			systemLines = append(systemLines, "角色记忆: "+character.Memory)
-		}
-		if strings.TrimSpace(character.SystemPrompt) != "" {
-			systemLines = append(systemLines, "角色系统提示: "+character.SystemPrompt)
-		}
-	}
 
-	prompt := []llm.ChatMessage{{Role: llm.RoleSystem, Content: strings.Join(systemLines, "\n")}}
-
-	if len(docs) > 0 {
-		parts := make([]string, 0, len(docs))
-		for _, doc := range docs {
-			parts = append(parts, fmt.Sprintf("[%s] %s: %s", doc.ID, doc.Title, util.Truncate(doc.Content, 280)))
-		}
-		prompt = append(prompt, llm.ChatMessage{Role: llm.RoleSystem, Content: "RAG上下文:\n" + strings.Join(parts, "\n")})
-	}
-
-	for _, msg := range messages {
-		role := llm.RoleUser
-		switch msg.Role {
-		case domain.RoleAssistant:
-			role = llm.RoleAssistant
-		case domain.RoleSystem:
-			role = llm.RoleSystem
-		}
-		prompt = append(prompt, llm.ChatMessage{Role: role, Content: msg.Content, Name: msg.AuthorName})
-	}
-
-	if strings.TrimSpace(userInput) != "" {
-		prompt = append(prompt, llm.ChatMessage{Role: llm.RoleUser, Content: userInput})
-	}
-	return prompt
-}
 
 

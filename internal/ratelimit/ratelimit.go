@@ -4,6 +4,7 @@ package ratelimit
 import (
 	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -111,10 +112,11 @@ func (l *Limiter) Middleware(next http.Handler) http.Handler {
 
 func clientIP(r *http.Request) string {
 	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		if ip, _, err := net.SplitHostPort(xff); err == nil {
-			return ip
+		// XFF is a comma-separated list of IPs; the first is the original client.
+		if first, _, ok := strings.Cut(xff, ","); ok {
+			return strings.TrimSpace(first)
 		}
-		return xff
+		return strings.TrimSpace(xff)
 	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {

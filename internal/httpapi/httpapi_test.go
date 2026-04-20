@@ -598,7 +598,7 @@ func TestHandleRoomDetail_PutPreservesProtectedFields(t *testing.T) {
 	if updated.CreatedBy != ownerID {
 		t.Fatalf("expected owner %q, got %q", ownerID, updated.CreatedBy)
 	}
-	if updated.Status != string(domain.RoomStatusActive) {
+	if updated.Status != domain.RoomStatusActive {
 		t.Fatalf("expected status %q, got %q", domain.RoomStatusActive, updated.Status)
 	}
 	if len(updated.Characters) != 1 {
