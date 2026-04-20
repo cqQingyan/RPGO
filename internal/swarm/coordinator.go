@@ -9,6 +9,7 @@ import (
 
 	"rpbackend/internal/domain"
 	"rpbackend/internal/llm"
+	"rpbackend/internal/util"
 )
 
 // Coordinator orchestrates multi-character swarm collaboration.
@@ -141,8 +142,8 @@ func (c *Coordinator) RunStep(
 	if len(outputs) > 0 {
 		room.Social.LastEvent = "swarm_step"
 		room.Social.DominantTopic = outputs[len(outputs)-1].AuthorName
-		room.Social.Tension = clamp(room.Social.Tension+len(outputs), 0, 100)
-		room.Social.Harmony = clamp(room.Social.Harmony-len(outputs)/2, 0, 100)
+		room.Social.Tension = util.Clamp(room.Social.Tension+len(outputs), 0, 100)
+		room.Social.Harmony = util.Clamp(room.Social.Harmony-len(outputs)/2, 0, 100)
 		room.UpdatedAt = time.Now().UTC()
 
 		c.maybeUpdateMemories(ctx, *room, outputs, updateChar)
@@ -175,11 +176,11 @@ func (c *Coordinator) maybeUpdateMemories(
 		if len(lines) == 0 {
 			continue
 		}
-		summary := fmt.Sprintf("[tick %d] %s", room.Social.Tick, truncate(strings.Join(lines, " / "), 300))
+		summary := fmt.Sprintf("[tick %d] %s", room.Social.Tick, util.Truncate(strings.Join(lines, " / "), 300))
 		if ch.Memory == "" {
 			ch.Memory = summary
 		} else {
-			ch.Memory = truncate(ch.Memory, 400) + "\n" + summary
+			ch.Memory = util.Truncate(ch.Memory, 400) + "\n" + summary
 		}
 		if updateChar != nil {
 			_, _ = updateChar(ctx, room.ID, ch)
@@ -224,7 +225,7 @@ func buildCharacterPrompt(room domain.Room, character *domain.Character, userInp
 	if len(docs) > 0 {
 		parts := make([]string, 0, len(docs))
 		for _, doc := range docs {
-			parts = append(parts, fmt.Sprintf("[%s] %s: %s", doc.ID, doc.Title, truncate(doc.Content, 280)))
+			parts = append(parts, fmt.Sprintf("[%s] %s: %s", doc.ID, doc.Title, util.Truncate(doc.Content, 280)))
 		}
 		prompt = append(prompt, llm.ChatMessage{Role: llm.RoleSystem, Content: "RAG上下文:\n" + strings.Join(parts, "\n")})
 	}
@@ -246,20 +247,4 @@ func buildCharacterPrompt(room domain.Room, character *domain.Character, userInp
 	return prompt
 }
 
-func truncate(s string, n int) string {
-	runes := []rune(s)
-	if len(runes) <= n {
-		return s
-	}
-	return string(runes[:n]) + "..."
-}
 
-func clamp(v, minVal, maxVal int) int {
-	if v < minVal {
-		return minVal
-	}
-	if v > maxVal {
-		return maxVal
-	}
-	return v
-}

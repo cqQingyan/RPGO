@@ -305,3 +305,37 @@ func TestKnowledgeDocument_Clone_IsolatesTags(t *testing.T) {
 		t.Fatal("original Tags should not be modified by clone")
 	}
 }
+
+func TestRoom_Clone_IsolatesSimConfigRules(t *testing.T) {
+	t.Parallel()
+
+	r := Room{
+		SimConfig: SimulationConfig{
+			Rules: []SimulationRuleConfig{
+				{Name: "tension_decay", Enabled: true, Params: map[string]any{"threshold": 70}},
+			},
+		},
+	}
+	clone := r.Clone()
+	clone.SimConfig.Rules[0].Params["threshold"] = 99
+	clone.SimConfig.Rules[0].Name = "modified"
+
+	if r.SimConfig.Rules[0].Params["threshold"] != 70 {
+		t.Fatal("original SimConfig.Rules Params should not be modified by clone")
+	}
+	if r.SimConfig.Rules[0].Name != "tension_decay" {
+		t.Fatal("original SimConfig.Rules Name should not be modified by clone")
+	}
+}
+
+func TestMessage_GetRoleAndContent(t *testing.T) {
+	t.Parallel()
+
+	m := Message{Role: RoleUser, Content: "hello"}
+	if m.GetRole() != string(RoleUser) {
+		t.Fatalf("expected %q, got %q", string(RoleUser), m.GetRole())
+	}
+	if m.GetContent() != "hello" {
+		t.Fatalf("expected 'hello', got %q", m.GetContent())
+	}
+}
