@@ -678,6 +678,8 @@ func (s *Server) handleRoomSubroutes(w http.ResponseWriter, r *http.Request) {
 		}
 	case "simulate":
 		s.handleRoomSimulate(w, r, roomID)
+	case "simulate-rules":
+		s.handleRoomSimulationRules(w, r, roomID)
 	case "swarm":
 		s.handleRoomSwarm(w, r, roomID)
 	case "clone":
@@ -819,7 +821,13 @@ func (s *Server) handleRoomSwarm(w http.ResponseWriter, r *http.Request, roomID 
 		return
 	}
 	s.publishRoomChanged(roomID, "room.swarm.completed")
-	writeJSON(w, http.StatusOK, map[string]any{"generated": messages})
+	resp := map[string]any{"generated": messages}
+	if len(messages) > 0 && messages[0].Metadata != nil {
+		if strategy, ok := messages[0].Metadata["strategy"]; ok {
+			resp["strategy"] = strategy
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleRoomDetail(w http.ResponseWriter, r *http.Request, roomID string) {
@@ -982,6 +990,20 @@ func (s *Server) handleRoomSimulate(w http.ResponseWriter, r *http.Request, room
 	if s.requireMethod(w, r, http.MethodPost) {
 		return
 	}
+	detailed := r.URL.Query().Get("detailed") == "true"
+	if detailed {
+		room, events, err := s.service.SimulateTickDetailed(r.Context(), roomID)
+		if err != nil {
+			writeServiceError(w, err, http.StatusNotFound)
+			return
+		}
+		s.publishRoomChanged(roomID, "room.simulated")
+		writeJSON(w, http.StatusOK, map[string]any{
+			"room":   service.RedactRoom(room),
+			"events": events,
+		})
+		return
+	}
 	room, err := s.service.SimulateTick(r.Context(), roomID)
 	if err != nil {
 		writeServiceError(w, err, http.StatusNotFound)
@@ -989,6 +1011,18 @@ func (s *Server) handleRoomSimulate(w http.ResponseWriter, r *http.Request, room
 	}
 	s.publishRoomChanged(roomID, "room.simulated")
 	writeRoom(w, http.StatusOK, room)
+}
+
+func (s *Server) handleRoomSimulationRules(w http.ResponseWriter, r *http.Request, roomID string) {
+	if s.requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	rules, err := s.service.SimulationRules(r.Context(), roomID)
+	if err != nil {
+		writeServiceError(w, err, http.StatusNotFound)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rules": rules})
 }
 
 func (s *Server) handleRoomStream(w http.ResponseWriter, r *http.Request, roomID string) {

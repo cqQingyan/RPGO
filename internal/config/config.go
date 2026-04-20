@@ -31,6 +31,10 @@ type Config struct {
 	WebhookURLs       string
 	RAGChunkSize      int
 	RAGChunkOverlap   int
+	RAGChunkStrategy  string
+	RAGEmbedder       string
+	SwarmStrategy     string
+	SwarmMemoryInterval int
 }
 
 // Load reads configuration from environment variables and applies safe defaults.
@@ -54,8 +58,12 @@ func Load() Config {
 		MaxRoomCharacters: getIntEnv("MAX_ROOM_CHARACTERS", domain.DefaultRoomMaxCharacters),
 		CORSAllowAll:      getBoolEnv("CORS_ALLOW_ALL", true),
 		WebhookURLs:       getEnv("WEBHOOK_URLS", ""),
-		RAGChunkSize:      getIntEnv("RAG_CHUNK_SIZE", 400),
-		RAGChunkOverlap:   getIntEnv("RAG_CHUNK_OVERLAP", 80),
+		RAGChunkSize:        getIntEnv("RAG_CHUNK_SIZE", 400),
+		RAGChunkOverlap:     getIntEnv("RAG_CHUNK_OVERLAP", 80),
+		RAGChunkStrategy:    getEnv("RAG_CHUNK_STRATEGY", "fixed"),
+		RAGEmbedder:         getEnv("RAG_EMBEDDER", "bag-of-words"),
+		SwarmStrategy:       getEnv("SWARM_STRATEGY", "round_robin"),
+		SwarmMemoryInterval: getIntEnv("SWARM_MEMORY_INTERVAL", 3),
 	}
 
 	if cfg.MaxRoomCharacters <= 0 || cfg.MaxRoomCharacters > domain.DefaultRoomMaxCharacters {
