@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"rpbackend/internal/domain"
+	"rpbackend/internal/util"
 )
 
 func testRoom() domain.Room {
@@ -227,13 +228,13 @@ func TestEngineSetRules(t *testing.T) {
 }
 
 func TestClampBounds(t *testing.T) {
-	if clamp(-5, 0, 100) != 0 {
+	if util.Clamp(-5, 0, 100) != 0 {
 		t.Fatal("expected 0")
 	}
-	if clamp(150, 0, 100) != 100 {
+	if util.Clamp(150, 0, 100) != 100 {
 		t.Fatal("expected 100")
 	}
-	if clamp(50, 0, 100) != 50 {
+	if util.Clamp(50, 0, 100) != 50 {
 		t.Fatal("expected 50")
 	}
 }

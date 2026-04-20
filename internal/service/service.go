@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"math"
 	"sort"
 	"strings"
 	"time"
@@ -32,87 +31,6 @@ type Service struct {
 	simEng   *simulation.Engine
 	ragEng   *rag.Engine
 	swarmCfg swarm.Config
-}
-
-func splitIntoChunks(content string, chunkSize, overlap int) []string {
-	trimmed := strings.TrimSpace(content)
-	if trimmed == "" {
-		return []string{}
-	}
-	runes := []rune(trimmed)
-	if chunkSize <= 0 || len(runes) <= chunkSize {
-		return []string{trimmed}
-	}
-	if overlap < 0 {
-		overlap = 0
-	}
-	if overlap >= chunkSize {
-		overlap = chunkSize / 2
-	}
-	step := chunkSize - overlap
-	if step <= 0 {
-		step = chunkSize
-	}
-	chunks := make([]string, 0, (len(runes)/step)+1)
-	for start := 0; start < len(runes); start += step {
-		end := start + chunkSize
-		if end > len(runes) {
-			end = len(runes)
-		}
-		chunk := strings.TrimSpace(string(runes[start:end]))
-		if chunk != "" {
-			chunks = append(chunks, chunk)
-		}
-		if end == len(runes) {
-			break
-		}
-	}
-	return chunks
-}
-
-func embedText(text string) map[string]float64 {
-	tokens := strings.Fields(strings.ToLower(strings.TrimSpace(text)))
-	if len(tokens) == 0 {
-		return map[string]float64{}
-	}
-	vec := make(map[string]float64, len(tokens))
-	for _, t := range tokens {
-		if t == "" {
-			continue
-		}
-		vec[t] += 1
-	}
-	norm := 0.0
-	for _, v := range vec {
-		norm += v * v
-	}
-	if norm == 0 {
-		return vec
-	}
-	norm = math.Sqrt(norm)
-	for k, v := range vec {
-		vec[k] = v / norm
-	}
-	return vec
-}
-
-func cosineSimilarity(a, b map[string]float64) float64 {
-	if len(a) == 0 || len(b) == 0 {
-		return 0
-	}
-	if len(a) > len(b) {
-		a, b = b, a
-	}
-	dot := 0.0
-	for k, av := range a {
-		if bv, ok := b[k]; ok {
-			dot += av * bv
-		}
-	}
-	if dot < 0 {
-		return 0
-	}
-	return dot
 }
 
 // New builds a new application service.
@@ -219,35 +137,7 @@ func (s *Service) SearchRooms(ctx context.Context, query, tag string) ([]domain.
 	if err != nil {
 		return nil, err
 	}
-	q := strings.ToLower(strings.TrimSpace(query))
-	t := strings.ToLower(strings.TrimSpace(tag))
-	if q == "" && t == "" {
-		return rooms, nil
-	}
-	filtered := make([]domain.Room, 0, len(rooms))
-	for _, r := range rooms {
-		if q != "" {
-			if !strings.Contains(strings.ToLower(r.Name), q) &&
-				!strings.Contains(strings.ToLower(r.Setting), q) &&
-				!strings.Contains(strings.ToLower(r.Summary), q) {
-				continue
-			}
-		}
-		if t != "" {
-			found := false
-			for _, rt := range r.Tags {
-				if strings.ToLower(rt) == t {
-					found = true
-					break
-				}
-			}
-			if !found {
-				continue
-			}
-		}
-		filtered = append(filtered, r)
-	}
-	return filtered, nil
+	return filterRoomList(rooms, query, tag), nil
 }
 
 func (s *Service) UpdateCharacter(ctx context.Context, roomID string, character domain.Character) (domain.Room, error) {
@@ -314,7 +204,7 @@ func (s *Service) SendMessage(ctx context.Context, message domain.Message) (doma
 			"message_id": msg.ID,
 			"role":       string(msg.Role),
 			"author":     msg.AuthorName,
-			"content":    truncate(msg.Content, 200),
+			"content":    util.Truncate(msg.Content, 200),
 		})
 	}
 	return msg, err
@@ -375,7 +265,7 @@ func (s *Service) EditMessage(ctx context.Context, roomID, messageID, newContent
 	s.hooks.Fire(webhook.EventMessage, roomID, map[string]any{
 		"action":     "edited",
 		"message_id": updated.ID,
-		"content":    truncate(updated.Content, 200),
+		"content":    util.Truncate(updated.Content, 200),
 	})
 	return updated, nil
 }
@@ -410,24 +300,38 @@ func (s *Service) SearchKnowledge(ctx context.Context, roomID, query string, lim
 	if limit <= 0 {
 		limit = 5
 	}
+
+	room, err := s.repo.GetRoom(ctx, roomID)
+	if err != nil {
+		return nil, err
+	}
+
 	docs, err := s.repo.ListDocuments(ctx, roomID)
 	if err != nil {
 		return nil, err
 	}
 
-	// Build RAG engine from room-level config or fall back to defaults
-	engine := s.ragEngineForRoom(domain.Room{})
+	engine := s.ragEngineForRoom(room)
 
 	ragDocs := make([]rag.DocContent, 0, len(docs))
 	for _, doc := range docs {
 		ragDocs = append(ragDocs, rag.DocContent{ID: doc.ID, Title: doc.Title, Content: doc.Content})
 	}
+
+	// If using TF-IDF, fit the embedder with the corpus before ranking.
+	if tfidfEng, ok := engine.TFIDFEmbedder(); ok {
+		corpus := make([]string, 0, len(docs))
+		for _, doc := range docs {
+			corpus = append(corpus, doc.Content)
+		}
+		tfidfEng.Fit(corpus)
+	}
+
 	ranked, err := engine.RankDocuments(ctx, q, ragDocs, limit)
 	if err != nil {
 		return nil, err
 	}
 
-	// Map ranked results back to domain documents
 	docMap := make(map[string]domain.KnowledgeDocument, len(docs))
 	for _, doc := range docs {
 		docMap[doc.ID] = doc
@@ -437,7 +341,7 @@ func (s *Service) SearchKnowledge(ctx context.Context, roomID, query string, lim
 		if orig, ok := docMap[hit.DocID]; ok {
 			enriched := orig.Clone()
 			enriched.ChunkCount = hit.ChunkCount
-			enriched.MatchSnippet = truncate(strings.TrimSpace(hit.BestChunk), 200)
+			enriched.MatchSnippet = util.Truncate(strings.TrimSpace(hit.BestChunk), 200)
 			enriched.SearchScore = hit.Score
 			results = append(results, enriched)
 		}
@@ -448,7 +352,6 @@ func (s *Service) SearchKnowledge(ctx context.Context, roomID, query string, lim
 // ragEngineForRoom returns a RAG engine configured from room-level settings,
 // falling back to the service-wide defaults.
 func (s *Service) ragEngineForRoom(room domain.Room) *rag.Engine {
-	cfg := s.ragEng // use service default
 	rc := room.RAGConfig
 	if rc.ChunkStrategy != "" || rc.ChunkSize > 0 || rc.Embedder != "" {
 		chunkCfg := rag.ChunkConfig{
@@ -474,7 +377,6 @@ func (s *Service) ragEngineForRoom(room domain.Room) *rag.Engine {
 		}
 		return rag.NewEngine(embedder, chunkCfg)
 	}
-	_ = cfg
 	return s.ragEng
 }
 
@@ -516,7 +418,7 @@ func (s *Service) providerFor(c *domain.Character) llm.Provider {
 
 	// If it's a mock provider, we don't need a base URL
 	if s.cfg.LLMProvider == "mock" {
-		return llm.NewMockProvider(defaultString(model, s.cfg.LLMModel))
+		return llm.NewMockProvider(util.DefaultString(model, s.cfg.LLMModel))
 	}
 
 	// For OpenAI compatible providers, we need a base URL
@@ -598,35 +500,7 @@ func (s *Service) FilterRooms(ctx context.Context, ownerID, query, tag string) (
 	if err != nil {
 		return nil, err
 	}
-	q := strings.ToLower(strings.TrimSpace(query))
-	t := strings.ToLower(strings.TrimSpace(tag))
-	if q == "" && t == "" {
-		return rooms, nil
-	}
-	filtered := make([]domain.Room, 0, len(rooms))
-	for _, r := range rooms {
-		if q != "" {
-			if !strings.Contains(strings.ToLower(r.Name), q) &&
-				!strings.Contains(strings.ToLower(r.Setting), q) &&
-				!strings.Contains(strings.ToLower(r.Summary), q) {
-				continue
-			}
-		}
-		if t != "" {
-			found := false
-			for _, rt := range r.Tags {
-				if strings.ToLower(rt) == t {
-					found = true
-					break
-				}
-			}
-			if !found {
-				continue
-			}
-		}
-		filtered = append(filtered, r)
-	}
-	return filtered, nil
+	return filterRoomList(rooms, query, tag), nil
 }
 
 func (s *Service) AddRoomTags(ctx context.Context, roomID string, tags []string) (domain.Room, error) {
@@ -869,11 +743,14 @@ func (s *Service) CloneRoom(ctx context.Context, sourceRoomID, name, createdBy s
 		Name:          name,
 		Setting:       source.Setting,
 		Summary:       source.Summary,
-		CreatedBy:     defaultString(createdBy, source.CreatedBy),
+		CreatedBy:     util.DefaultString(createdBy, source.CreatedBy),
 		Tags:          append([]string(nil), source.Tags...),
 		MaxCharacters: source.MaxCharacters,
 		Scene:         source.Scene,
 		Social:        source.Social,
+		SimConfig:     source.Clone().SimConfig,
+		SwarmConfig:   source.SwarmConfig,
+		RAGConfig:     source.RAGConfig,
 		Status:        source.Status,
 	})
 	if err != nil {
@@ -1005,36 +882,6 @@ func (s *Service) RunSwarmStep(ctx context.Context, roomID string, maxTurns int)
 	return outputs, err
 }
 
-const memoryUpdateInterval = 3
-
-func (s *Service) maybeUpdateCharacterMemories(ctx context.Context, room domain.Room, newOutputs []domain.Message) {
-	if room.Social.Tick%memoryUpdateInterval != 0 {
-		return
-	}
-	for i := range room.Characters {
-		c := &room.Characters[i]
-		if !c.IsLLM {
-			continue
-		}
-		var lines []string
-		for _, msg := range newOutputs {
-			if msg.AuthorID == c.ID && strings.TrimSpace(msg.Content) != "" {
-				lines = append(lines, msg.Content)
-			}
-		}
-		if len(lines) == 0 {
-			continue
-		}
-		summary := fmt.Sprintf("[tick %d] %s", room.Social.Tick, truncate(strings.Join(lines, " / "), 300))
-		if c.Memory == "" {
-			c.Memory = summary
-		} else {
-			c.Memory = truncate(c.Memory, 400) + "\n" + summary
-		}
-		_, _ = s.repo.UpdateCharacter(ctx, room.ID, *c)
-	}
-}
-
 func buildScenePrompt(room domain.Room, characterID, userInput string, messages []domain.Message, docs []domain.KnowledgeDocument) []llm.ChatMessage {
 	character := findCharacter(room, characterID)
 	return buildCharacterPrompt(room, character, userInput, messages, docs)
@@ -1062,7 +909,7 @@ func buildCharacterPrompt(room domain.Room, character *domain.Character, userInp
 	if len(docs) > 0 {
 		parts := make([]string, 0, len(docs))
 		for _, doc := range docs {
-			parts = append(parts, fmt.Sprintf("[%s] %s: %s", doc.ID, doc.Title, truncate(doc.Content, 280)))
+			parts = append(parts, fmt.Sprintf("[%s] %s: %s", doc.ID, doc.Title, util.Truncate(doc.Content, 280)))
 		}
 		prompt = append(prompt, llm.ChatMessage{Role: llm.RoleSystem, Content: "RAG上下文:\n" + strings.Join(parts, "\n")})
 	}
@@ -1098,22 +945,6 @@ func findCharacter(room domain.Room, characterID string) *domain.Character {
 	return nil
 }
 
-func lastUserMessage(messages []domain.Message) string {
-	for i := len(messages) - 1; i >= 0; i-- {
-		if messages[i].Role == domain.RoleUser && strings.TrimSpace(messages[i].Content) != "" {
-			return messages[i].Content
-		}
-	}
-	return ""
-}
-
-func defaultString(value, fallback string) string {
-	if strings.TrimSpace(value) != "" {
-		return value
-	}
-	return fallback
-}
-
 func hasSceneUpdate(scene domain.SceneState) bool {
 	return strings.TrimSpace(scene.Location) != "" ||
 		strings.TrimSpace(scene.Mood) != "" ||
@@ -1132,20 +963,35 @@ func sceneSystemPrompt(room domain.Room) string {
 	}, "\n"))
 }
 
-func truncate(s string, n int) string {
-	runes := []rune(s)
-	if len(runes) <= n {
-		return s
+// filterRoomList applies query and tag filters to a room slice.
+func filterRoomList(rooms []domain.Room, query, tag string) []domain.Room {
+	q := strings.ToLower(strings.TrimSpace(query))
+	t := strings.ToLower(strings.TrimSpace(tag))
+	if q == "" && t == "" {
+		return rooms
 	}
-	return string(runes[:n]) + "..."
-}
-
-func clamp(v, minVal, maxVal int) int {
-	if v < minVal {
-		return minVal
+	filtered := make([]domain.Room, 0, len(rooms))
+	for _, r := range rooms {
+		if q != "" {
+			if !strings.Contains(strings.ToLower(r.Name), q) &&
+				!strings.Contains(strings.ToLower(r.Setting), q) &&
+				!strings.Contains(strings.ToLower(r.Summary), q) {
+				continue
+			}
+		}
+		if t != "" {
+			found := false
+			for _, rt := range r.Tags {
+				if strings.ToLower(rt) == t {
+					found = true
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+		}
+		filtered = append(filtered, r)
 	}
-	if v > maxVal {
-		return maxVal
-	}
-	return v
+	return filtered
 }

@@ -141,6 +141,12 @@ type Message struct {
 	EditedAt   *time.Time     `json:"edited_at,omitempty" bson:"edited_at,omitempty"`
 }
 
+// GetRole implements util.RoleContent.
+func (m Message) GetRole() string { return string(m.Role) }
+
+// GetContent implements util.RoleContent.
+func (m Message) GetContent() string { return m.Content }
+
 // KnowledgeDocument is the canonical RAG document stored per room.
 type KnowledgeDocument struct {
 	ID           string    `json:"id" bson:"id"`
@@ -250,7 +256,7 @@ func (r Room) HasCharacter(id string) bool {
 	return false
 }
 
-// Clone returns a shallow copy with copied slices for safe use across goroutines.
+// Clone returns a deep copy with copied slices and maps for safe use across goroutines.
 func (r Room) Clone() Room {
 	clone := r
 	if len(r.Characters) > 0 {
@@ -261,6 +267,18 @@ func (r Room) Clone() Room {
 	}
 	if len(r.Tags) > 0 {
 		clone.Tags = append([]string(nil), r.Tags...)
+	}
+	if len(r.SimConfig.Rules) > 0 {
+		clone.SimConfig.Rules = make([]SimulationRuleConfig, len(r.SimConfig.Rules))
+		for i, rc := range r.SimConfig.Rules {
+			clone.SimConfig.Rules[i] = rc
+			if len(rc.Params) > 0 {
+				clone.SimConfig.Rules[i].Params = make(map[string]any, len(rc.Params))
+				for k, v := range rc.Params {
+					clone.SimConfig.Rules[i].Params[k] = v
+				}
+			}
+		}
 	}
 	return clone
 }

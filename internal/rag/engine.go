@@ -123,6 +123,12 @@ func (e *Engine) EmbedderName() string {
 	return e.embedder.Name()
 }
 
+// TFIDFEmbedder returns the underlying TFIDFEmbedder if the engine uses one.
+func (e *Engine) TFIDFEmbedder() (*TFIDFEmbedder, bool) {
+	t, ok := e.embedder.(*TFIDFEmbedder)
+	return t, ok
+}
+
 // ChunkStrategy returns the configured chunking strategy.
 func (e *Engine) ChunkStrategy() ChunkStrategy {
 	return e.chunkCfg.Strategy

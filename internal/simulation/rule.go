@@ -1,6 +1,9 @@
 package simulation
 
-import "rpbackend/internal/domain"
+import (
+	"rpbackend/internal/domain"
+	"rpbackend/internal/util"
+)
 
 // Rule is a single simulation rule evaluated each tick.
 type Rule interface {
@@ -38,7 +41,7 @@ func (r TensionDecayRule) Evaluate(s *domain.SocialState, _ *domain.Room, bus *E
 	}
 	if s.Harmony > threshold {
 		old := s.Tension
-		s.Tension = clamp(s.Tension-amount, 0, 100)
+		s.Tension = util.Clamp(s.Tension-amount, 0, 100)
 		if s.Tension < old {
 			bus.Emit(Event{
 				Type:        EventTensionDrop,
@@ -69,7 +72,7 @@ func (r HarmonyDecayRule) Evaluate(s *domain.SocialState, _ *domain.Room, bus *E
 	}
 	if s.Tension > threshold {
 		old := s.Harmony
-		s.Harmony = clamp(s.Harmony-amount, 0, 100)
+		s.Harmony = util.Clamp(s.Harmony-amount, 0, 100)
 		if s.Harmony < old {
 			bus.Emit(Event{
 				Type:        EventHarmonyDrop,
@@ -99,8 +102,8 @@ func (r NaturalDriftRule) Evaluate(s *domain.SocialState, _ *domain.Room, bus *E
 		harmonyDelta = -1
 	}
 	if s.Tension <= 70 && s.Harmony <= 70 {
-		s.Tension = clamp(s.Tension+tensionDelta, 0, 100)
-		s.Harmony = clamp(s.Harmony+harmonyDelta, 0, 100)
+		s.Tension = util.Clamp(s.Tension+tensionDelta, 0, 100)
+		s.Harmony = util.Clamp(s.Harmony+harmonyDelta, 0, 100)
 	}
 }
 
@@ -146,7 +149,7 @@ func (r AssistantHarmonyBoostRule) Evaluate(s *domain.SocialState, room *domain.
 	idx := s.Tick % len(room.Characters)
 	if room.Characters[idx].Role == domain.RoleAssistant {
 		old := s.Harmony
-		s.Harmony = clamp(s.Harmony+amount, 0, 100)
+		s.Harmony = util.Clamp(s.Harmony+amount, 0, 100)
 		if s.Harmony > old {
 			bus.Emit(Event{
 				Type:        EventHarmonyRise,
@@ -220,12 +223,4 @@ func DefaultRules() []Rule {
 	}
 }
 
-func clamp(v, minVal, maxVal int) int {
-	if v < minVal {
-		return minVal
-	}
-	if v > maxVal {
-		return maxVal
-	}
-	return v
-}
+
