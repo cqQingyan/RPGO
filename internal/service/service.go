@@ -4,13 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
 	"rpbackend/internal/config"
 	"rpbackend/internal/domain"
 	"rpbackend/internal/llm"
+	"rpbackend/internal/prompt"
 	"rpbackend/internal/rag"
 	"rpbackend/internal/simulation"
 	"rpbackend/internal/store"
@@ -78,7 +78,6 @@ func (s *Service) ListRooms(ctx context.Context) ([]domain.Room, error) {
 }
 
 func (s *Service) CreateRoom(ctx context.Context, room domain.Room) (domain.Room, error) {
-	room.ID = strings.TrimSpace(room.ID)
 	room.Normalize()
 	if room.MaxCharacters <= 0 {
 		room.MaxCharacters = s.cfg.MaxRoomCharacters
@@ -86,7 +85,7 @@ func (s *Service) CreateRoom(ctx context.Context, room domain.Room) (domain.Room
 	if room.MaxCharacters > s.cfg.MaxRoomCharacters {
 		room.MaxCharacters = s.cfg.MaxRoomCharacters
 	}
-	if strings.TrimSpace(room.ID) == "" {
+	if room.ID == "" {
 		room.ID = util.NewID("room")
 	}
 	return s.repo.CreateRoom(ctx, room)
@@ -188,10 +187,10 @@ func (s *Service) SendMessage(ctx context.Context, message domain.Message) (doma
 	// Guard: paused or archived rooms cannot receive new messages.
 	room, err := s.repo.GetRoom(ctx, message.RoomID)
 	if err == nil {
-		if room.Status == string(domain.RoomStatusPaused) {
+		if room.Status == domain.RoomStatusPaused {
 			return domain.Message{}, fmt.Errorf("room is paused, cannot send messages")
 		}
-		if room.Status == string(domain.RoomStatusArchived) {
+		if room.Status == domain.RoomStatusArchived {
 			return domain.Message{}, fmt.Errorf("room is archived, cannot send messages")
 		}
 	}
@@ -295,7 +294,7 @@ func (s *Service) ListKnowledge(ctx context.Context, roomID string) ([]domain.Kn
 func (s *Service) SearchKnowledge(ctx context.Context, roomID, query string, limit int) ([]domain.KnowledgeDocument, error) {
 	q := strings.TrimSpace(query)
 	if q == "" {
-		return s.repo.SearchDocuments(ctx, roomID, query, limit)
+		return s.repo.SearchDocuments(ctx, roomID, q, limit)
 	}
 	if limit <= 0 {
 		limit = 5
@@ -396,7 +395,7 @@ func (s *Service) SetRoomStatus(ctx context.Context, roomID, status string) (dom
 	if err != nil {
 		return domain.Room{}, err
 	}
-	room.Status = status
+	room.Status = domain.RoomStatus(status)
 	room.UpdatedAt = time.Now().UTC()
 	return s.repo.UpdateRoom(ctx, room)
 }
@@ -435,15 +434,24 @@ func (s *Service) providerFor(c *domain.Character) llm.Provider {
 	return llm.NewOpenAICompatibleProvider(baseURL, key, model)
 }
 
-func (s *Service) StreamReply(ctx context.Context, roomID, characterID, userInput string, out chan<- llm.StreamChunk) error {
+// replyContext holds the pre-computed state needed to generate a reply.
+type replyContext struct {
+	room     domain.Room
+	char     *domain.Character
+	provider llm.Provider
+	request  llm.ChatRequest
+}
+
+// prepareReply validates the room and assembles the LLM request context.
+func (s *Service) prepareReply(ctx context.Context, roomID, characterID, userInput string) (*replyContext, error) {
 	room, err := s.repo.GetRoom(ctx, roomID)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if room.Status == string(domain.RoomStatusPaused) || room.Status == string(domain.RoomStatusArchived) {
-		return fmt.Errorf("room is %s, cannot generate reply", room.Status)
+	if room.Status == domain.RoomStatusPaused || room.Status == domain.RoomStatusArchived {
+		return nil, fmt.Errorf("room is %s, cannot generate reply", room.Status)
 	}
-	char := findCharacter(room, characterID)
+	char := prompt.FindCharacter(room, characterID)
 	provider := s.providerFor(char)
 	contextLimit := s.cfg.RAGChunkSize / 10
 	if contextLimit < 10 {
@@ -451,21 +459,33 @@ func (s *Service) StreamReply(ctx context.Context, roomID, characterID, userInpu
 	}
 	messages, _ := s.repo.ListMessages(ctx, roomID, 0, contextLimit)
 	contextDocs, _ := s.repo.SearchDocuments(ctx, roomID, userInput, 5)
-	prompt := buildScenePrompt(room, characterID, userInput, messages, contextDocs)
+	p := prompt.BuildCharacterPrompt(room, char, userInput, messages, contextDocs)
 	model := s.cfg.LLMModel
 	if char != nil && char.Model != "" {
 		model = char.Model
 	}
-	req := llm.ChatRequest{
-		Model:       model,
-		RoomID:      roomID,
-		CharacterID: characterID,
-		Messages:    prompt,
+	return &replyContext{
+		room:     room,
+		char:     char,
+		provider: provider,
+		request: llm.ChatRequest{
+			Model:       model,
+			RoomID:      roomID,
+			CharacterID: characterID,
+			Messages:    p,
+		},
+	}, nil
+}
+
+func (s *Service) StreamReply(ctx context.Context, roomID, characterID, userInput string, out chan<- llm.StreamChunk) error {
+	rc, err := s.prepareReply(ctx, roomID, characterID, userInput)
+	if err != nil {
+		return err
 	}
 	collected := make(chan llm.StreamChunk, 64)
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- provider.StreamCompletion(ctx, req, collected)
+		errCh <- rc.provider.StreamCompletion(ctx, rc.request, collected)
 		close(collected)
 	}()
 	var fullContent strings.Builder
@@ -480,8 +500,8 @@ func (s *Service) StreamReply(ctx context.Context, roomID, characterID, userInpu
 	}
 	if fullContent.Len() > 0 {
 		_, _ = s.repo.AppendMessage(ctx, domain.Message{
-			RoomID:     roomID,
-			AuthorID:   characterID,
+			RoomID:     rc.request.RoomID,
+			AuthorID:   rc.request.CharacterID,
 			AuthorName: lastChunk.Model,
 			Role:       domain.RoleAssistant,
 			Content:    fullContent.String(),
@@ -559,43 +579,19 @@ func (s *Service) ExportRoom(ctx context.Context, roomID string) (map[string]any
 }
 
 func (s *Service) GenerateReply(ctx context.Context, roomID, characterID, userInput string) (llm.ChatResponse, error) {
-	room, err := s.repo.GetRoom(ctx, roomID)
+	rc, err := s.prepareReply(ctx, roomID, characterID, userInput)
 	if err != nil {
 		return llm.ChatResponse{}, err
 	}
-	if room.Status == string(domain.RoomStatusPaused) || room.Status == string(domain.RoomStatusArchived) {
-		return llm.ChatResponse{}, fmt.Errorf("room is %s, cannot generate reply", room.Status)
-	}
-
-	char := findCharacter(room, characterID)
-	provider := s.providerFor(char)
-	contextLimit := s.cfg.RAGChunkSize / 10
-	if contextLimit < 10 {
-		contextLimit = 20
-	}
-	messages, _ := s.repo.ListMessages(ctx, roomID, 0, contextLimit)
-	contextDocs, _ := s.repo.SearchDocuments(ctx, roomID, userInput, 5)
-
-	prompt := buildScenePrompt(room, characterID, userInput, messages, contextDocs)
-	model := s.cfg.LLMModel
-	if char != nil && char.Model != "" {
-		model = char.Model
-	}
-	request := llm.ChatRequest{
-		Model:       model,
-		RoomID:      roomID,
-		CharacterID: characterID,
-		Messages:    prompt,
-	}
-	response, err := provider.ChatCompletion(ctx, request)
+	response, err := rc.provider.ChatCompletion(ctx, rc.request)
 	if err != nil {
 		return llm.ChatResponse{}, err
 	}
 
 	if len(response.Choices) > 0 {
 		_, _ = s.repo.AppendMessage(ctx, domain.Message{
-			RoomID:     roomID,
-			AuthorID:   characterID,
+			RoomID:     rc.request.RoomID,
+			AuthorID:   rc.request.CharacterID,
 			AuthorName: response.Model,
 			Role:       domain.RoleAssistant,
 			Content:    response.Choices[0].Message.Content,
@@ -610,16 +606,10 @@ func (s *Service) GenerateReply(ctx context.Context, roomID, characterID, userIn
 }
 
 func (s *Service) SimulateTick(ctx context.Context, roomID string) (domain.Room, error) {
-	room, err := s.repo.GetRoom(ctx, roomID)
+	room, events, err := s.SimulateTickDetailed(ctx, roomID)
 	if err != nil {
-		return domain.Room{}, err
+		return room, err
 	}
-
-	// Build a simulation engine from room-level config or fall back to defaults
-	engine := s.simEngineForRoom(room)
-	events := engine.Tick(&room)
-
-	// Fire webhook for each significant event
 	for _, evt := range events {
 		if evt.Type != simulation.EventTick {
 			s.hooks.Fire(webhook.EventStatus, roomID, map[string]any{
@@ -628,8 +618,7 @@ func (s *Service) SimulateTick(ctx context.Context, roomID string) (domain.Room,
 			})
 		}
 	}
-
-	return s.repo.UpdateRoom(ctx, room)
+	return room, nil
 }
 
 // SimulateTickDetailed is like SimulateTick but also returns the events
@@ -882,85 +871,12 @@ func (s *Service) RunSwarmStep(ctx context.Context, roomID string, maxTurns int)
 	return outputs, err
 }
 
-func buildScenePrompt(room domain.Room, characterID, userInput string, messages []domain.Message, docs []domain.KnowledgeDocument) []llm.ChatMessage {
-	character := findCharacter(room, characterID)
-	return buildCharacterPrompt(room, character, userInput, messages, docs)
-}
-
-func buildCharacterPrompt(room domain.Room, character *domain.Character, userInput string, messages []domain.Message, docs []domain.KnowledgeDocument) []llm.ChatMessage {
-	systemLines := []string{sceneSystemPrompt(room)}
-	if character != nil {
-		if strings.TrimSpace(character.Name) != "" {
-			systemLines = append(systemLines, "当前角色: "+character.Name)
-		}
-		if strings.TrimSpace(character.Persona) != "" {
-			systemLines = append(systemLines, "角色人格: "+character.Persona)
-		}
-		if strings.TrimSpace(character.Memory) != "" {
-			systemLines = append(systemLines, "角色记忆: "+character.Memory)
-		}
-		if strings.TrimSpace(character.SystemPrompt) != "" {
-			systemLines = append(systemLines, "角色系统提示: "+character.SystemPrompt)
-		}
-	}
-
-	prompt := []llm.ChatMessage{{Role: llm.RoleSystem, Content: strings.Join(systemLines, "\n")}}
-
-	if len(docs) > 0 {
-		parts := make([]string, 0, len(docs))
-		for _, doc := range docs {
-			parts = append(parts, fmt.Sprintf("[%s] %s: %s", doc.ID, doc.Title, util.Truncate(doc.Content, 280)))
-		}
-		prompt = append(prompt, llm.ChatMessage{Role: llm.RoleSystem, Content: "RAG上下文:\n" + strings.Join(parts, "\n")})
-	}
-
-	sorted := append([]domain.Message(nil), messages...)
-	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].CreatedAt.Before(sorted[j].CreatedAt) })
-	for _, msg := range sorted {
-		role := llm.RoleUser
-		switch msg.Role {
-		case domain.RoleAssistant:
-			role = llm.RoleAssistant
-		case domain.RoleSystem:
-			role = llm.RoleSystem
-		}
-		prompt = append(prompt, llm.ChatMessage{Role: role, Content: msg.Content, Name: msg.AuthorName})
-	}
-
-	if strings.TrimSpace(userInput) != "" {
-		prompt = append(prompt, llm.ChatMessage{Role: llm.RoleUser, Content: userInput})
-	}
-	return prompt
-}
-
-func findCharacter(room domain.Room, characterID string) *domain.Character {
-	if strings.TrimSpace(characterID) == "" {
-		return nil
-	}
-	for i := range room.Characters {
-		if room.Characters[i].ID == characterID {
-			return &room.Characters[i]
-		}
-	}
-	return nil
-}
-
 func hasSceneUpdate(scene domain.SceneState) bool {
 	return strings.TrimSpace(scene.Location) != "" ||
 		strings.TrimSpace(scene.Mood) != "" ||
 		strings.TrimSpace(scene.TimeOfDay) != "" ||
 		len(scene.Tags) > 0 ||
 		scene.Tension != 0
-}
-
-func sceneSystemPrompt(room domain.Room) string {
-	return strings.TrimSpace(strings.Join([]string{
-		"你是房间制RP引擎中的角色生成器，必须保持高自由度、连续性和人物一致性。",
-		"房间名称: " + room.Name,
-		"场景: " + room.Scene.Location + " / " + room.Scene.Mood + " / " + room.Scene.TimeOfDay,
-		"请优先遵循世界观、角色设定、社交状态与RAG上下文。",
-		"如果信息不足，合理补全但不要跳出角色。",
-	}, "\n"))
 }
 
 // filterRoomList applies query and tag filters to a room slice.

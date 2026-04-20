@@ -274,14 +274,7 @@ func (m *Manager) ChangePassword(userID, currentPassword, newPassword string) (d
 			return domain.UserAccount{}, err
 		}
 	}
-	for token, ownerID := range m.sessions {
-		if ownerID == userID {
-			delete(m.sessions, token)
-			if m.store != nil {
-				_ = m.store.DeleteSession(context.Background(), token)
-			}
-		}
-	}
+	m.invalidateSessions(userID)
 	return updated.Account, nil
 }
 
@@ -309,14 +302,7 @@ func (m *Manager) ResetPassword(userID, newPassword string) (domain.UserAccount,
 			return domain.UserAccount{}, err
 		}
 	}
-	for token, ownerID := range m.sessions {
-		if ownerID == userID {
-			delete(m.sessions, token)
-			if m.store != nil {
-				_ = m.store.DeleteSession(context.Background(), token)
-			}
-		}
-	}
+	m.invalidateSessions(userID)
 	return updated.Account, nil
 }
 
@@ -387,11 +373,7 @@ func (m *Manager) DeleteAccount(userID string) error {
 	}
 	delete(m.usersByID, userID)
 	delete(m.byName, normalizeUsername(record.Account.Username))
-	for token, ownerID := range m.sessions {
-		if ownerID == userID {
-			delete(m.sessions, token)
-		}
-	}
+	m.invalidateSessions(userID)
 	return nil
 }
 
@@ -415,6 +397,19 @@ func (m *Manager) Close(ctx context.Context) error {
 		return nil
 	}
 	return m.store.Close(ctx)
+}
+
+// invalidateSessions removes all sessions for the given user.
+// Must be called while m.mu is held.
+func (m *Manager) invalidateSessions(userID string) {
+	for token, ownerID := range m.sessions {
+		if ownerID == userID {
+			delete(m.sessions, token)
+			if m.store != nil {
+				_ = m.store.DeleteSession(context.Background(), token)
+			}
+		}
+	}
 }
 
 func (m *Manager) hashPassword(password string) string {

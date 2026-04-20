@@ -35,7 +35,7 @@ func TestCreateRoom_SetsDefaultsAndID(t *testing.T) {
 	if room.ID == "" {
 		t.Fatal("expected non-empty room ID")
 	}
-	if room.Status != "active" {
+	if room.Status != domain.RoomStatusActive {
 		t.Fatalf("expected status 'active', got %q", room.Status)
 	}
 	if room.MaxCharacters != 12 {
@@ -508,7 +508,7 @@ func TestSetRoomStatus_ValidStatus(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SetRoomStatus(%q): %v", status, err)
 		}
-		if updated.Status != status {
+		if updated.Status != domain.RoomStatus(status) {
 			t.Fatalf("expected status %q, got %q", status, updated.Status)
 		}
 	}
