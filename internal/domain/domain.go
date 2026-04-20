@@ -67,6 +67,32 @@ type SocialState struct {
 	Tick          int    `json:"tick" bson:"tick"`
 }
 
+// SimulationRuleConfig is a JSON-friendly description of a single simulation rule.
+type SimulationRuleConfig struct {
+	Name    string         `json:"name" bson:"name"`
+	Enabled bool           `json:"enabled" bson:"enabled"`
+	Params  map[string]any `json:"params,omitempty" bson:"params,omitempty"`
+}
+
+// SimulationConfig holds per-room simulation settings.
+type SimulationConfig struct {
+	Rules []SimulationRuleConfig `json:"rules,omitempty" bson:"rules,omitempty"`
+}
+
+// SwarmConfig holds per-room swarm scheduling settings.
+type SwarmConfig struct {
+	Strategy       string `json:"strategy,omitempty" bson:"strategy,omitempty"`
+	MemoryInterval int    `json:"memory_interval,omitempty" bson:"memory_interval,omitempty"`
+}
+
+// RAGConfig holds per-room RAG settings.
+type RAGConfig struct {
+	ChunkStrategy string `json:"chunk_strategy,omitempty" bson:"chunk_strategy,omitempty"`
+	ChunkSize     int    `json:"chunk_size,omitempty" bson:"chunk_size,omitempty"`
+	ChunkOverlap  int    `json:"chunk_overlap,omitempty" bson:"chunk_overlap,omitempty"`
+	Embedder      string `json:"embedder,omitempty" bson:"embedder,omitempty"`
+}
+
 // Character describes a player or AI-controlled entity inside a room.
 type Character struct {
 	ID           string        `json:"id" bson:"id"`
@@ -84,19 +110,22 @@ type Character struct {
 
 // Room is the core container for RP play sessions.
 type Room struct {
-	ID            string      `json:"id" bson:"id"`
-	Name          string      `json:"name" bson:"name"`
-	Setting       string      `json:"setting,omitempty" bson:"setting,omitempty"`
-	Summary       string      `json:"summary,omitempty" bson:"summary,omitempty"`
-	CreatedBy     string      `json:"created_by,omitempty" bson:"created_by,omitempty"`
-	Status        string      `json:"status,omitempty" bson:"status,omitempty"`
-	Tags          []string    `json:"tags,omitempty" bson:"tags,omitempty"`
-	MaxCharacters int         `json:"max_characters" bson:"max_characters"`
-	Characters    []Character `json:"characters,omitempty" bson:"characters,omitempty"`
-	Scene         SceneState  `json:"scene" bson:"scene"`
-	Social        SocialState `json:"social" bson:"social"`
-	CreatedAt     time.Time   `json:"created_at" bson:"created_at"`
-	UpdatedAt     time.Time   `json:"updated_at" bson:"updated_at"`
+	ID            string           `json:"id" bson:"id"`
+	Name          string           `json:"name" bson:"name"`
+	Setting       string           `json:"setting,omitempty" bson:"setting,omitempty"`
+	Summary       string           `json:"summary,omitempty" bson:"summary,omitempty"`
+	CreatedBy     string           `json:"created_by,omitempty" bson:"created_by,omitempty"`
+	Status        string           `json:"status,omitempty" bson:"status,omitempty"`
+	Tags          []string         `json:"tags,omitempty" bson:"tags,omitempty"`
+	MaxCharacters int              `json:"max_characters" bson:"max_characters"`
+	Characters    []Character      `json:"characters,omitempty" bson:"characters,omitempty"`
+	Scene         SceneState       `json:"scene" bson:"scene"`
+	Social        SocialState      `json:"social" bson:"social"`
+	SimConfig     SimulationConfig `json:"sim_config,omitempty" bson:"sim_config,omitempty"`
+	SwarmConfig   SwarmConfig      `json:"swarm_config,omitempty" bson:"swarm_config,omitempty"`
+	RAGConfig     RAGConfig        `json:"rag_config,omitempty" bson:"rag_config,omitempty"`
+	CreatedAt     time.Time        `json:"created_at" bson:"created_at"`
+	UpdatedAt     time.Time        `json:"updated_at" bson:"updated_at"`
 }
 
 // Message is a single turn or event in a room timeline.

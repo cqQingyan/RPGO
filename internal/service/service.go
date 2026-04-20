@@ -12,7 +12,10 @@ import (
 	"rpbackend/internal/config"
 	"rpbackend/internal/domain"
 	"rpbackend/internal/llm"
+	"rpbackend/internal/rag"
+	"rpbackend/internal/simulation"
 	"rpbackend/internal/store"
+	"rpbackend/internal/swarm"
 	"rpbackend/internal/util"
 	"rpbackend/internal/webhook"
 )
@@ -22,10 +25,13 @@ var ErrForbidden = errors.New("forbidden")
 
 // Service contains the domain logic for room RP, RAG, and social simulation.
 type Service struct {
-	cfg   config.Config
-	repo  store.Repository
-	llm   llm.Provider
-	hooks *webhook.Dispatcher
+	cfg      config.Config
+	repo     store.Repository
+	llm      llm.Provider
+	hooks    *webhook.Dispatcher
+	simEng   *simulation.Engine
+	ragEng   *rag.Engine
+	swarmCfg swarm.Config
 }
 
 func splitIntoChunks(content string, chunkSize, overlap int) []string {
@@ -111,7 +117,34 @@ func cosineSimilarity(a, b map[string]float64) float64 {
 
 // New builds a new application service.
 func New(cfg config.Config, repo store.Repository, provider llm.Provider) *Service {
-	return &Service{cfg: cfg, repo: repo, llm: provider, hooks: webhook.New(cfg.WebhookURLs)}
+	chunkCfg := rag.ChunkConfig{
+		Strategy: rag.ChunkStrategy(cfg.RAGChunkStrategy),
+		Size:     cfg.RAGChunkSize,
+		Overlap:  cfg.RAGChunkOverlap,
+	}
+	var embedder rag.Embedder
+	switch strings.ToLower(cfg.RAGEmbedder) {
+	case "tfidf":
+		embedder = rag.NewTFIDFEmbedder()
+	default:
+		embedder = rag.NewBagOfWordsEmbedder()
+	}
+
+	swarmCfg := swarm.Config{
+		Strategy:       swarm.Strategy(cfg.SwarmStrategy),
+		DefaultModel:   cfg.LLMModel,
+		MemoryInterval: cfg.SwarmMemoryInterval,
+	}
+
+	return &Service{
+		cfg:      cfg,
+		repo:     repo,
+		llm:      provider,
+		hooks:    webhook.New(cfg.WebhookURLs),
+		simEng:   simulation.NewEngine(nil),
+		ragEng:   rag.NewEngine(embedder, chunkCfg),
+		swarmCfg: swarmCfg,
+	}
 }
 
 func (s *Service) Health(ctx context.Context) error {
@@ -381,46 +414,68 @@ func (s *Service) SearchKnowledge(ctx context.Context, roomID, query string, lim
 	if err != nil {
 		return nil, err
 	}
-	qVec := embedText(q)
-	type scoredDoc struct {
-		doc   domain.KnowledgeDocument
-		score float64
-	}
-	scored := make([]scoredDoc, 0, len(docs))
+
+	// Build RAG engine from room-level config or fall back to defaults
+	engine := s.ragEngineForRoom(domain.Room{})
+
+	ragDocs := make([]rag.DocContent, 0, len(docs))
 	for _, doc := range docs {
-		chunks := splitIntoChunks(doc.Content, s.cfg.RAGChunkSize, s.cfg.RAGChunkOverlap)
-		bestScore := -1.0
-		bestChunk := ""
-		for _, chunk := range chunks {
-			score := cosineSimilarity(qVec, embedText(chunk))
-			if score > bestScore {
-				bestScore = score
-				bestChunk = chunk
-			}
-		}
-		if bestScore <= 0 {
-			continue
-		}
-		enriched := doc.Clone()
-		enriched.ChunkCount = len(chunks)
-		enriched.MatchSnippet = truncate(strings.TrimSpace(bestChunk), 200)
-		enriched.SearchScore = bestScore
-		scored = append(scored, scoredDoc{doc: enriched, score: bestScore})
+		ragDocs = append(ragDocs, rag.DocContent{ID: doc.ID, Title: doc.Title, Content: doc.Content})
 	}
-	sort.SliceStable(scored, func(i, j int) bool {
-		if math.Abs(scored[i].score-scored[j].score) < 1e-9 {
-			return scored[i].doc.UpdatedAt.After(scored[j].doc.UpdatedAt)
-		}
-		return scored[i].score > scored[j].score
-	})
-	if len(scored) > limit {
-		scored = scored[:limit]
+	ranked, err := engine.RankDocuments(ctx, q, ragDocs, limit)
+	if err != nil {
+		return nil, err
 	}
-	results := make([]domain.KnowledgeDocument, 0, len(scored))
-	for _, item := range scored {
-		results = append(results, item.doc)
+
+	// Map ranked results back to domain documents
+	docMap := make(map[string]domain.KnowledgeDocument, len(docs))
+	for _, doc := range docs {
+		docMap[doc.ID] = doc
+	}
+	results := make([]domain.KnowledgeDocument, 0, len(ranked))
+	for _, hit := range ranked {
+		if orig, ok := docMap[hit.DocID]; ok {
+			enriched := orig.Clone()
+			enriched.ChunkCount = hit.ChunkCount
+			enriched.MatchSnippet = truncate(strings.TrimSpace(hit.BestChunk), 200)
+			enriched.SearchScore = hit.Score
+			results = append(results, enriched)
+		}
 	}
 	return results, nil
+}
+
+// ragEngineForRoom returns a RAG engine configured from room-level settings,
+// falling back to the service-wide defaults.
+func (s *Service) ragEngineForRoom(room domain.Room) *rag.Engine {
+	cfg := s.ragEng // use service default
+	rc := room.RAGConfig
+	if rc.ChunkStrategy != "" || rc.ChunkSize > 0 || rc.Embedder != "" {
+		chunkCfg := rag.ChunkConfig{
+			Strategy: rag.ChunkStrategy(rc.ChunkStrategy),
+			Size:     rc.ChunkSize,
+			Overlap:  rc.ChunkOverlap,
+		}
+		if chunkCfg.Strategy == "" {
+			chunkCfg.Strategy = rag.ChunkFixed
+		}
+		if chunkCfg.Size <= 0 {
+			chunkCfg.Size = s.cfg.RAGChunkSize
+		}
+		if chunkCfg.Overlap <= 0 {
+			chunkCfg.Overlap = s.cfg.RAGChunkOverlap
+		}
+		var embedder rag.Embedder
+		switch strings.ToLower(rc.Embedder) {
+		case "tfidf":
+			embedder = rag.NewTFIDFEmbedder()
+		default:
+			embedder = rag.NewBagOfWordsEmbedder()
+		}
+		return rag.NewEngine(embedder, chunkCfg)
+	}
+	_ = cfg
+	return s.ragEng
 }
 
 func (s *Service) UpsertKnowledge(ctx context.Context, doc domain.KnowledgeDocument) (domain.KnowledgeDocument, error) {
@@ -685,28 +740,68 @@ func (s *Service) SimulateTick(ctx context.Context, roomID string) (domain.Room,
 	if err != nil {
 		return domain.Room{}, err
 	}
-	room.Social.Tick++
 
-	// More dynamic tension/harmony adjustment
-	if room.Social.Tension > 70 {
-		room.Social.Harmony = clamp(room.Social.Harmony-2, 0, 100)
-	} else if room.Social.Harmony > 70 {
-		room.Social.Tension = clamp(room.Social.Tension-1, 0, 100)
-	} else {
-		room.Social.Tension = clamp(room.Social.Tension+1, 0, 100)
-		room.Social.Harmony = clamp(room.Social.Harmony-1, 0, 100)
-	}
+	// Build a simulation engine from room-level config or fall back to defaults
+	engine := s.simEngineForRoom(room)
+	events := engine.Tick(&room)
 
-	if len(room.Characters) > 0 {
-		activeChar := room.Characters[room.Social.Tick%len(room.Characters)]
-		room.Social.DominantTopic = activeChar.Name
-		if activeChar.Role == domain.RoleAssistant {
-			room.Social.Harmony = clamp(room.Social.Harmony+2, 0, 100)
+	// Fire webhook for each significant event
+	for _, evt := range events {
+		if evt.Type != simulation.EventTick {
+			s.hooks.Fire(webhook.EventStatus, roomID, map[string]any{
+				"sim_event":   string(evt.Type),
+				"description": evt.Description,
+			})
 		}
 	}
-	room.Social.LastEvent = fmt.Sprintf("tick_%d", room.Social.Tick)
-	room.UpdatedAt = time.Now().UTC()
+
 	return s.repo.UpdateRoom(ctx, room)
+}
+
+// SimulateTickDetailed is like SimulateTick but also returns the events
+// produced during the tick.
+func (s *Service) SimulateTickDetailed(ctx context.Context, roomID string) (domain.Room, []simulation.Event, error) {
+	room, err := s.repo.GetRoom(ctx, roomID)
+	if err != nil {
+		return domain.Room{}, nil, err
+	}
+	engine := s.simEngineForRoom(room)
+	events := engine.Tick(&room)
+	updated, err := s.repo.UpdateRoom(ctx, room)
+	if err != nil {
+		return domain.Room{}, events, err
+	}
+	return updated, events, nil
+}
+
+// SimulationRules returns the active rule names for a room.
+func (s *Service) SimulationRules(ctx context.Context, roomID string) ([]string, error) {
+	room, err := s.repo.GetRoom(ctx, roomID)
+	if err != nil {
+		return nil, err
+	}
+	engine := s.simEngineForRoom(room)
+	return engine.RuleNames(), nil
+}
+
+// simEngineForRoom builds a simulation engine from per-room config or
+// falls back to the service default.
+func (s *Service) simEngineForRoom(room domain.Room) *simulation.Engine {
+	if len(room.SimConfig.Rules) > 0 {
+		ruleConfigs := make([]simulation.RuleConfig, 0, len(room.SimConfig.Rules))
+		for _, rc := range room.SimConfig.Rules {
+			ruleConfigs = append(ruleConfigs, simulation.RuleConfig{
+				Name:    rc.Name,
+				Enabled: rc.Enabled,
+				Params:  rc.Params,
+			})
+		}
+		rules := simulation.BuildRulesFromConfig(ruleConfigs)
+		if len(rules) > 0 {
+			return simulation.NewEngine(rules)
+		}
+	}
+	return s.simEng
 }
 
 func (s *Service) AvailableModels(ctx context.Context) ([]llm.ModelInfo, error) {
@@ -860,78 +955,54 @@ func (s *Service) RunSwarmStep(ctx context.Context, roomID string, maxTurns int)
 		return nil, err
 	}
 
-	characters := make([]domain.Character, 0, len(room.Characters))
-	for _, character := range room.Characters {
-		if character.IsLLM || character.Role == domain.RoleAssistant {
-			characters = append(characters, character)
-		}
-	}
-	if len(characters) == 0 {
-		return nil, errors.New("no llm characters found in room")
-	}
-	if maxTurns <= 0 || maxTurns > len(characters) {
-		maxTurns = len(characters)
-	}
-
 	recentMessages, _ := s.repo.ListMessages(ctx, roomID, 0, 20)
 	contextDocs, _ := s.repo.SearchDocuments(ctx, roomID, "", 5)
-	userInput := lastUserMessage(recentMessages)
-	outputs := make([]domain.Message, 0, maxTurns)
 
-	for i := 0; i < maxTurns; i++ {
-		character := characters[i]
-		prompt := buildCharacterPrompt(room, &character, userInput, recentMessages, contextDocs)
-		provider := s.providerFor(&character)
-		response, err := provider.ChatCompletion(ctx, llm.ChatRequest{
-			Model:        defaultString(character.Model, s.cfg.LLMModel),
-			RoomID:       roomID,
-			CharacterID:  character.ID,
-			SystemPrompt: character.SystemPrompt,
-			Messages:     prompt,
-		})
-		if err != nil {
-			return outputs, err
-		}
-		if len(response.Choices) == 0 {
-			continue
-		}
-		msg := domain.Message{
-			RoomID:     roomID,
-			AuthorID:   character.ID,
-			AuthorName: character.Name,
-			Role:       domain.RoleAssistant,
-			Content:    response.Choices[0].Message.Content,
-			Metadata: map[string]any{
-				"source":    "swarm",
-				"model":     response.Model,
-				"character": character.ID,
-			},
-		}
-		created, err := s.repo.AppendMessage(ctx, msg)
-		if err != nil {
-			return outputs, err
-		}
-		outputs = append(outputs, created)
-		recentMessages = append(recentMessages, created)
+	// Determine scheduling strategy from room config or global default
+	strategy := swarm.Strategy(s.cfg.SwarmStrategy)
+	if room.SwarmConfig.Strategy != "" {
+		strategy = swarm.Strategy(room.SwarmConfig.Strategy)
+	}
+	memInterval := s.swarmCfg.MemoryInterval
+	if room.SwarmConfig.MemoryInterval > 0 {
+		memInterval = room.SwarmConfig.MemoryInterval
 	}
 
-	room.Social.Tick += len(outputs)
+	coordinator := swarm.NewCoordinator(swarm.Config{
+		Strategy:       strategy,
+		DefaultModel:   s.cfg.LLMModel,
+		MemoryInterval: memInterval,
+	}, func(c *domain.Character) llm.Provider {
+		return s.providerFor(c)
+	})
+	coordinator.SetScheduler(swarm.NewScheduler(strategy, recentMessages))
+
+	result, err := coordinator.RunStep(
+		ctx, &room, maxTurns, recentMessages, contextDocs,
+		func(ctx context.Context, msg domain.Message) (domain.Message, error) {
+			return s.repo.AppendMessage(ctx, msg)
+		},
+		func(ctx context.Context, roomID string, ch domain.Character) (domain.Room, error) {
+			return s.repo.UpdateCharacter(ctx, roomID, ch)
+		},
+	)
+	if err != nil && result == nil {
+		return nil, err
+	}
+
+	outputs := result.Messages
 	if len(outputs) > 0 {
-		room.Social.LastEvent = "swarm_step"
-		room.Social.DominantTopic = outputs[len(outputs)-1].AuthorName
-		room.Social.Tension = clamp(room.Social.Tension+len(outputs), 0, 100)
-		room.Social.Harmony = clamp(room.Social.Harmony-len(outputs)/2, 0, 100)
-		room.UpdatedAt = time.Now().UTC()
 		_, _ = s.repo.UpdateRoom(ctx, room)
-		s.maybeUpdateCharacterMemories(ctx, room, outputs)
 		s.hooks.Fire(webhook.EventSwarm, roomID, map[string]any{
 			"turns":       len(outputs),
 			"tick":        room.Social.Tick,
 			"last_author": room.Social.DominantTopic,
+			"strategy":    string(result.StrategyUsed),
+			"order":       result.ScheduleOrder,
 		})
 	}
 
-	return outputs, nil
+	return outputs, err
 }
 
 const memoryUpdateInterval = 3
